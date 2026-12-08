@@ -1,0 +1,72 @@
+name: Quran Shorts
+
+on:
+  schedule:
+    - cron: "0 5 * * *"          # elke dag 06:00 NL (winter) / 07:00 (zomer)
+    - cron: "0 3 * * 1"          # maandag 04:00: virale wachtrij verversen
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Alleen renderen, niet uploaden"
+        type: boolean
+        default: true
+      viraal:
+        description: "Ook de virale wachtrij verversen (Apify)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  shorts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Systeempakketten
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libraqm0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+
+      - name: Virale wachtrij (maandag of handmatig)
+        if: github.event.schedule == '0 3 * * 1' || inputs.viraal == true
+        env:
+          APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
+        run: python viraal.py
+
+      - name: Short maken en (privé) uploaden
+        if: github.event.schedule != '0 3 * * 1'
+        env:
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+        run: |
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            python quran_shorts.py --count 1 --dry-run
+          else
+            python quran_shorts.py --count 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shorts-${{ github.run_number }}
+          path: output/
+          retention-days: 14
+
+      - name: Voortgang bewaren
+        if: success()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add voortgang.json wachtrij.json 2>/dev/null || true
+          git diff --staged --quiet || git commit -m "chore: voortgang"
+          git push
