@@ -33,7 +33,8 @@ import re
 import subprocess
 import time
 import unicodedata
-from datetime import date, datetime
+from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
 import requests
@@ -50,7 +51,7 @@ ACHTERGRONDEN = ROOT / "assets" / "backgrounds"
 VOORTGANG = ROOT / "voortgang.json"
 WACHTRIJ = ROOT / "wachtrij.json"          # gevuld door viraal.py
 
-VIDEOS_PER_DAG = 1
+VIDEOS_PER_DAG = 2
 MAX_SEC = 58
 FPS = 30
 W, H = 1080, 1920
@@ -63,6 +64,9 @@ HEADERS = {"User-Agent": "quran-shorts-bot/8.0"}
 ED_ARABISCH = "quran-uthmani"
 ED_ENGELS = "en.sahih"            # Saheeh International (alquran.cloud)
 QC_ENGELS = 20                    # Saheeh International (Quran.com)
+ED_NEDERLANDS = "nl.siregar"      # Sofian S. Siregar (alquran.cloud)
+QC_NEDERLANDS = 144               # Sofian S. Siregar (Quran.com)
+GRIJS_NL = (200, 198, 190, 255)
 
 RECITEURS = [
     {"naam": "Mishary Alafasy", "edition": "ar.alafasy"},
@@ -74,11 +78,23 @@ RECITEURS = [
 
 # Vaste lijst als de virale wachtrij leeg is. (surah, start, eind)
 SEGMENTEN = [
-    (94, 1, 8), (103, 1, 3), (2, 186, 186), (112, 1, 4), (113, 1, 5),
+    (94, 1, 8), (103, 1, 3), (112, 1, 4), (113, 1, 5),
     (114, 1, 6), (55, 1, 13), (36, 1, 10), (67, 1, 5),
     (93, 1, 11), (2, 152, 157), (39, 53, 53), (65, 3, 3), (13, 28, 28),
-    (3, 190, 191), (20, 25, 28), (21, 87, 87), (40, 60, 60), (99, 1, 8),
+    (3, 190, 190), (20, 25, 28), (40, 60, 60), (99, 1, 8),
 ]
+# Juz Amma (78-114) in stukken van max 5 ayahs. Past een stuk niet, dan slaat
+# main() het over en pakt het volgende.
+_JUZ_AMMA = dict(zip(range(78, 115), [40,46,42,29,19,36,25,22,17,19,26,30,20,15,21,
+    11,8,8,19,5,8,8,11,11,8,3,9,5,4,7,3,6,3,5,4,5,6]))
+for _s, _n in _JUZ_AMMA.items():
+    for _a in range(1, _n + 1, 5):
+        _seg = (_s, _a, min(_a + 4, _n))
+        if _seg not in SEGMENTEN:
+            SEGMENTEN.append(_seg)
+
+# Publicatietijden (Nederlandse tijd). Video n van de dag gaat om PUBLICEER[n] live.
+PUBLICEER = ["11:00", "18:00"]
 
 # 5 achtergronden, ma t/m vr elk een eigen. In het weekend gaat de reeks door.
 ACHTERGROND_VOLGORDE = ["1_sterren", "2_zee", "3_woestijn", "4_regen", "5_bergen"]
@@ -204,9 +220,11 @@ def haal_ayah_data(surah: int, start: int, eind: int, audio_edition: str) -> tup
     en = _get_json(f"{API}/surah/{surah}/{ED_ENGELS}")["data"]["ayahs"]
     qc_ar = _get_json(f"{QURAN_COM}/quran/verses/uthmani?chapter_number={surah}")["verses"]
     qc_en = _get_json(f"{QURAN_COM}/quran/translations/{QC_ENGELS}?chapter_number={surah}")["translations"]
+    nl = _get_json(f"{API}/surah/{surah}/{ED_NEDERLANDS}")["data"]["ayahs"]
+    qc_nl = _get_json(f"{QURAN_COM}/quran/translations/{QC_NEDERLANDS}?chapter_number={surah}")["translations"]
 
     n = meta["numberOfAyahs"]
-    if not (len(audio) == len(ar) == len(en) == len(qc_ar) == len(qc_en) == n):
+    if not (len(audio) == len(ar) == len(en) == len(qc_ar) == len(qc_en) == len(nl) == len(qc_nl) == n):
         raise TekstFout(f"surah {surah}: aantal ayahs verschilt tussen bronnen")
     if not (1 <= start <= eind <= n):
         raise TekstFout(f"surah {surah} heeft {n} ayahs, gevraagd {start}-{eind}")
@@ -234,9 +252,15 @@ def haal_ayah_data(surah: int, start: int, eind: int, audio_edition: str) -> tup
                 f"{surah}:{nr} ENGELSE VERTALING WIJKT AF tussen bronnen.\n"
                 f"  quran.com:     {tekst_en}\n  alquran.cloud: {en[i]['text']}")
 
+        tekst_nl = schoon_qc_vertaling(qc_nl[i]["text"])
+        if engels_gelijk(tekst_nl, nl[i]["text"]) < 0.5:
+            raise TekstFout(
+                f"{surah}:{nr} NEDERLANDSE VERTALING WIJKT AF tussen bronnen.\n"
+                f"  quran.com:     {tekst_nl}\n  alquran.cloud: {nl[i]['text']}")
+
         ayahs.append({"abs": audio[i]["number"], "nr": nr,
                       "audio_url": audio[i].get("audio", ""),
-                      "ar": tekst_ar, "en": tekst_en})
+                      "ar": tekst_ar, "en": tekst_en, "nl": tekst_nl})
 
     print(f"    tekstcontrole OK: {len(ayahs)} ayahs, Arabisch identiek in 2 bronnen, "
           f"Engels bevestigd")
@@ -334,7 +358,7 @@ def _schaduwtekst(d, xy, tekst, f, kleur, **kw):
 
 
 def render_overlay(ayah: dict, surah: int, reciteur: str, uit: Path) -> Path:
-    """De band met Arabisch + Engels, plus de verwijzing onderaan."""
+    """De band met Arabisch + Engels + Nederlands, plus de verwijzing onderaan."""
     img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     marge, pad = 70, 50
@@ -342,15 +366,18 @@ def render_overlay(ayah: dict, surah: int, reciteur: str, uit: Path) -> Path:
     rtl = {"language": "ar", "direction": "rtl"}
 
     f_ar, ar_regels = _past(d, ayah["ar"], "quran", int(max_w * 0.95), 4, 76, 48, **rtl)
-    f_en, en_regels = _past(d, ayah["en"], "latin", max_w, 5, 42, 32)
-    if len(ar_regels) > 4 or len(en_regels) > 5:
+    f_en, en_regels = _past(d, ayah["en"], "latin", max_w, 4, 40, 30)
+    f_nl, nl_regels = _past(d, ayah.get("nl", ""), "latin", max_w, 4, 36, 28)
+    if len(ar_regels) > 4 or len(en_regels) > 4 or len(nl_regels) > 4:
         raise RuntimeError(f"ayah {surah}:{ayah['nr']} is te lang voor één scherm")
     f_ref = font("latin", 30)
 
     ar_lh = int(f_ar.size * 1.85)
     en_lh = int(f_en.size * 1.45)
     tussen = 64
-    hoogte = len(ar_regels) * ar_lh + tussen + len(en_regels) * en_lh + 70
+    nl_lh = int(f_nl.size * 1.45)
+    hoogte = (len(ar_regels) * ar_lh + tussen + len(en_regels) * en_lh
+              + (28 + len(nl_regels) * nl_lh if nl_regels else 0) + 70)
     y0 = BAND_Y_MIDDEN - hoogte // 2
 
     d.rounded_rectangle([marge, y0 - pad + 10, W - marge, y0 + hoogte + pad - 10],
@@ -363,6 +390,11 @@ def render_overlay(ayah: dict, surah: int, reciteur: str, uit: Path) -> Path:
     for r in en_regels:
         d.text((W // 2, y), r, font=f_en, fill=ZACHTWIT, anchor="ma")
         y += en_lh
+    if nl_regels:
+        y += 28
+        for r in nl_regels:
+            d.text((W // 2, y), r, font=f_nl, fill=GRIJS_NL, anchor="ma")
+            y += nl_lh
     d.text((W // 2, y + 28), f"{surah}:{ayah['nr']}  ·  {reciteur}",
            font=f_ref, fill=(180, 178, 169, 255), anchor="ma")
     img.save(uit)
@@ -436,7 +468,7 @@ class QuotaOp(Exception):
 
 
 def upload(video: Path, titel: str, beschrijving: str, tags: list[str],
-           privacy: str = "private") -> str | None:
+           privacy: str = "private", publish_at: str | None = None) -> str | None:
     """Standaard PRIVÉ: jij keurt in YouTube Studio goed en zet hem openbaar."""
     cid, csec, rtok = (os.environ.get(k, "") for k in
                        ("YT_CLIENT_ID", "YT_CLIENT_SECRET", "YT_REFRESH_TOKEN"))
@@ -453,7 +485,8 @@ def upload(video: Path, titel: str, beschrijving: str, tags: list[str],
 
     meta = {"snippet": {"title": titel[:100], "description": beschrijving[:4900],
                         "tags": tags, "categoryId": "22", "defaultLanguage": "en"},
-            "status": {"privacyStatus": privacy, "selfDeclaredMadeForKids": False}}
+            "status": {"privacyStatus": privacy, "selfDeclaredMadeForKids": False,
+                       **({"publishAt": publish_at} if publish_at else {})}}
     grootte = video.stat().st_size
     init = requests.post(
         "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status",
@@ -554,7 +587,7 @@ def beschrijving(r: dict) -> tuple[str, str, list[str]]:
     tekst = (f"Surah {m['englishName']} ({m['englishNameTranslation']}) {ref}\n"
              f"Recited by {r['rec']['naam']}\n\n"
              + "\n\n".join(f"{x['ar']}\n{x['en']} ({r['surah']}:{x['nr']})" for x in a)
-             + "\n\nTranslation: Saheeh International."
+             + "\n\nTranslation: Saheeh International (EN), Sofian S. Siregar (NL)."
              "\nArabic text verified against two independent sources (Tanzil and Quran.com)."
              "\nBackground: Wikimedia Commons (see channel credits)."
              "\n\n#Quran #QuranRecitation #Islam #Shorts #QuranVerses")
@@ -619,19 +652,24 @@ def main() -> None:
             a, _, b = rest.partition("-")
             seg, bron = (int(s), int(a), int(b or a)), "handmatig"
         else:
-            seg, bron = volgend_stuk(vg)
+            seg, bron = None, ""
         rec = RECITEURS[args.reciteur if args.reciteur is not None
                         else vg["rec_idx"] % len(RECITEURS)]
         vg["rec_idx"] += 1
         print(f"  bron: {bron}")
 
-        try:
-            r = maak_een(seg, rec, dag, args.achtergrond, n + 1)
-        except TekstFout as e:
-            print(f"\n  !!! TEKSTCONTROLE GEFAALD, GEEN VIDEO GEMAAKT !!!\n  {e}\n")
-            continue
-        except Exception as e:
-            print(f"  MISLUKT: {type(e).__name__}: {e}")
+        r = None
+        for _poging in range(1 if args.segment else 6):
+            if not args.segment:
+                seg, bron = volgend_stuk(vg)
+            try:
+                r = maak_een(seg, rec, dag, args.achtergrond, n + 1)
+                break
+            except TekstFout as e:
+                print(f"\n  !!! TEKSTCONTROLE GEFAALD, OVERGESLAGEN !!!\n  {e}\n")
+            except Exception as e:
+                print(f"  OVERGESLAGEN {seg}: {type(e).__name__}: {e}")
+        if r is None:
             continue
 
         titel, tekst, tags = beschrijving(r)
@@ -641,8 +679,16 @@ def main() -> None:
             print("    dry-run: niet geüpload")
             continue
         try:
+            pub = None
+            if not args.public and n < len(PUBLICEER):
+                u, m = map(int, PUBLICEER[n].split(":"))
+                t = datetime.now(ZoneInfo("Europe/Amsterdam")).replace(
+                    hour=u, minute=m, second=0, microsecond=0)
+                if t > datetime.now(ZoneInfo("Europe/Amsterdam")):
+                    pub = t.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    print(f"    gepland: {PUBLICEER[n]} NL")
             vid = upload(r["video"], titel, tekst, tags,
-                         "public" if args.public else "private")
+                         "public" if args.public else "private", pub)
         except QuotaOp:
             print("  YouTube-quotum op, morgen verder.")
             break

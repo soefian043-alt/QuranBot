@@ -50,9 +50,9 @@ jobs:
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
         run: |
           if [ "${{ inputs.dry_run }}" = "true" ]; then
-            python quran_shorts.py --count 1 --dry-run
+            python quran_shorts.py --count 2 --dry-run
           else
-            python quran_shorts.py --count 1
+            python quran_shorts.py --count 2
           fi
 
       - uses: actions/upload-artifact@v4
