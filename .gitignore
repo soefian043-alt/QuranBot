@@ -5,3 +5,4 @@ __pycache__/
 .env
 .venv/
 client_secret*.json
+CLAUDE.md

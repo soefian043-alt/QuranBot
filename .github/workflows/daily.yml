@@ -21,7 +21,7 @@ permissions:
 jobs:
   shorts:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
@@ -50,9 +50,23 @@ jobs:
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
         run: |
           if [ "${{ inputs.dry_run }}" = "true" ]; then
-            python quran_shorts.py --count 2 --dry-run
+            python quran_shorts.py --count 3 --dry-run
           else
-            python quran_shorts.py --count 2
+            python quran_shorts.py --count 3
+          fi
+
+      - name: Hele surah maken en (privé) uploaden
+        if: github.event.schedule != '0 3 * * 1'
+        continue-on-error: true
+        env:
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+        run: |
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            python quran_shorts.py --surah --dry-run
+          else
+            python quran_shorts.py --surah
           fi
 
       - uses: actions/upload-artifact@v4

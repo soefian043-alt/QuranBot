@@ -51,7 +51,7 @@ ACHTERGRONDEN = ROOT / "assets" / "backgrounds"
 VOORTGANG = ROOT / "voortgang.json"
 WACHTRIJ = ROOT / "wachtrij.json"          # gevuld door viraal.py
 
-VIDEOS_PER_DAG = 2
+VIDEOS_PER_DAG = 3
 MAX_SEC = 58
 FPS = 30
 W, H = 1080, 1920
@@ -94,7 +94,11 @@ for _s, _n in _JUZ_AMMA.items():
             SEGMENTEN.append(_seg)
 
 # Publicatietijden (Nederlandse tijd). Video n van de dag gaat om PUBLICEER[n] live.
-PUBLICEER = ["11:00", "18:00"]
+PUBLICEER = ["11:00", "15:00", "18:00"]
+SURAH_PUBLICEER = "20:00"          # hele surah (liggende video)
+SURAH_MAX_SEC = 15 * 60           # langer kan pas na kanaalverificatie
+# Juz Amma, kortste surahs eerst (minste ayahs).
+SURAH_VOLGORDE = sorted(_JUZ_AMMA, key=lambda s: (_JUZ_AMMA[s], -s))
 
 # 5 achtergronden, ma t/m vr elk een eigen. In het weekend gaat de reeks door.
 ACHTERGROND_VOLGORDE = ["1_sterren", "2_zee", "3_woestijn", "4_regen", "5_bergen"]
@@ -104,6 +108,13 @@ ZACHTWIT = (237, 235, 228, 255)
 GRIJS = (211, 209, 199, 255)
 BAND = (0, 0, 0, 175)
 BAND_Y_MIDDEN = int(H * 0.52)     # de band staat altijd op deze hoogte
+
+
+def zet_liggend() -> None:
+    """Formaat voor een hele surah: 1920x1080."""
+    global W, H, BAND_Y_MIDDEN
+    W, H = 1920, 1080
+    BAND_Y_MIDDEN = int(H * 0.55)
 
 FONTS = {
     "quran": ROOT / "assets/fonts/AmiriQuran.ttf",
@@ -404,9 +415,10 @@ def render_overlay(ayah: dict, surah: int, reciteur: str, uit: Path) -> Path:
 def render_kop(meta: dict, uit: Path) -> Path:
     img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    _schaduwtekst(d, (W // 2, 230), f"Surah {meta['englishName']}",
+    y = 230 if H > W else 50
+    _schaduwtekst(d, (W // 2, y), f"Surah {meta['englishName']}",
                   font("latin", 46, "Medium"), WIT, anchor="ma")
-    _schaduwtekst(d, (W // 2, 295), meta["englishNameTranslation"],
+    _schaduwtekst(d, (W // 2, y + 65), meta["englishNameTranslation"],
                   font("latin", 30), GRIJS, anchor="ma")
     img.save(uit)
     return uit
@@ -436,7 +448,7 @@ def maak_video(audio: Path, ayahs: list[dict], overlays: list[Path], kop: Path,
         cmd += ["-loop", "1", "-i", str(p)]
 
     frames = int(duur * FPS) + FPS
-    graaf = [f"[0:v]scale=2160:3840,zoompan=z='1+0.06*on/{frames}':d=1:"
+    graaf = [f"[0:v]scale={2*W}:{2*H}:force_original_aspect_ratio=increase,crop={2*W}:{2*H},zoompan=z='1+0.06*on/{frames}':d=1:"
              f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={W}x{H}:fps={FPS},"
              f"eq=brightness=-0.06:saturation=1.05,vignette=PI/5[bg]"]
     vorig, t = "bg", 0.0
@@ -613,6 +625,80 @@ DEMO = [
 ]
 
 
+def maak_surah(args, vg: dict, dag: date) -> None:
+    """Hele surah, liggend 1920x1080. Zelfde tekstcontrole; past iets niet
+    (te lang, ayah te lang voor het scherm), dan de hele surah overslaan."""
+    zet_liggend()
+    vg.setdefault("surahs_gedaan", [])
+    if args.surah:
+        kandidaten = [args.surah]
+    else:
+        kandidaten = [s for s in SURAH_VOLGORDE if s not in vg["surahs_gedaan"]]
+        if not kandidaten:
+            print("  Juz Amma compleet, opnieuw beginnen.")
+            vg["surahs_gedaan"] = []
+            kandidaten = list(SURAH_VOLGORDE)
+    rec = RECITEURS[args.reciteur if args.reciteur is not None
+                    else vg.get("surah_rec_idx", 0) % len(RECITEURS)]
+    for surah in kandidaten[:3]:
+        print(f"\n[surah] {surah} | {rec['naam']}")
+        try:
+            n = _get_json(f"{API}/surah/{surah}")["data"]["numberOfAyahs"]
+            meta, ayahs = haal_ayah_data(surah, 1, n, rec["edition"])
+            audio = WERKMAP / "audio_surah.mp3"
+            download_audio(ayahs, rec["edition"], audio)
+            duur = sum(a["duur"] for a in ayahs)
+            if duur > SURAH_MAX_SEC:
+                raise RuntimeError(f"{duur:.0f}s is langer dan {SURAH_MAX_SEC}s")
+            overlays = [render_overlay(a, surah, rec["naam"], WERKMAP / f"sov_{i}.png")
+                        for i, a in enumerate(ayahs)]
+            kop = render_kop(meta, WERKMAP / "skop.png")
+            bg = kies_achtergrond(dag, args.achtergrond)
+            video = maak_video(audio, ayahs, overlays, kop, bg, duur,
+                               OUTPUT / f"{dag:%Y-%m-%d}_surah{surah}.mp4")
+            for p in overlays + [kop, audio]:
+                p.unlink(missing_ok=True)
+            print(f"    klaar: {video.name} ({duur / 60:.1f} min)")
+            break
+        except TekstFout as e:
+            print(f"\n  !!! TEKSTCONTROLE GEFAALD, OVERGESLAGEN !!!\n  {e}\n")
+        except Exception as e:
+            print(f"  OVERGESLAGEN surah {surah}: {type(e).__name__}: {e}")
+    else:
+        return
+
+    r = {"video": video, "meta": meta, "ayahs": ayahs, "rec": rec,
+         "surah": surah, "bg": bg.stem}
+    _, tekst, tags = beschrijving(r)
+    titel = (f"Surah {meta['englishName']} ({meta['englishNameTranslation']}) | "
+             f"Full | {rec['naam']} | Arabic, English & Dutch")
+    tekst = tekst.replace("#Shorts ", "")
+    tags = [t for t in tags if t != "Shorts"] + ["Full surah"]
+    schrijf_rapport(r, titel)
+    if args.dry_run:
+        print("    dry-run: niet geüpload")
+        return
+    pub = None
+    if not args.public:
+        u, m = map(int, SURAH_PUBLICEER.split(":"))
+        t = datetime.now(ZoneInfo("Europe/Amsterdam")).replace(
+            hour=u, minute=m, second=0, microsecond=0)
+        if t > datetime.now(ZoneInfo("Europe/Amsterdam")):
+            pub = t.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        vid = upload(video, titel, tekst, tags,
+                     "public" if args.public else "private", pub)
+    except QuotaOp:
+        print("  YouTube-quotum op, morgen verder.")
+        return
+    if vid:
+        vg["totaal"] += 1
+        vg["surah_rec_idx"] = vg.get("surah_rec_idx", 0) + 1
+        if surah not in vg["surahs_gedaan"]:
+            vg["surahs_gedaan"].append(surah)
+        bewaar(VOORTGANG, vg)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--count", type=int, default=VIDEOS_PER_DAG)
@@ -621,6 +707,8 @@ def main() -> None:
     ap.add_argument("--segment", help="bv. 94:5-8")
     ap.add_argument("--reciteur", type=int, help="index in RECITEURS")
     ap.add_argument("--achtergrond", help="sterren, zee, woestijn, regen of bergen")
+    ap.add_argument("--surah", nargs="?", const=0, type=int,
+                    help="hele surah als liggende video (zonder nummer: volgende kortste)")
     ap.add_argument("--public", action="store_true", help="direct openbaar (afgeraden)")
     args = ap.parse_args()
 
@@ -643,6 +731,8 @@ def main() -> None:
         return
 
     vg = laad(VOORTGANG, {"idx": 0, "totaal": 0, "gedaan": []})
+    if args.surah is not None:
+        return maak_surah(args, vg, dag)
     vg.setdefault("rec_idx", vg.get("idx", 0))
     gemaakt = 0
 
